@@ -527,7 +527,7 @@ fn format_metrics_with_status(
     body.push_str("# TYPE ormp_indexer_datalens_requests_total counter\n");
     body.push_str("# HELP ormp_indexer_reorg_rollbacks_total ORMP reorg rollbacks.\n");
     body.push_str("# TYPE ormp_indexer_reorg_rollbacks_total counter\n");
-    body.push_str("# HELP ormp_indexer_incomplete_serves_total ORMP queries that stopped on provider_error or budget_exhausted.\n");
+    body.push_str("# HELP ormp_indexer_incomplete_serves_total Incomplete ORMP Datalens responses by reason.\n");
     body.push_str("# TYPE ormp_indexer_incomplete_serves_total counter\n");
 
     for row in &runtime.runtime_rows {
