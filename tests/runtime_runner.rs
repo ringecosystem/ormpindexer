@@ -1197,7 +1197,25 @@ async fn test_runner_does_not_query_blocks_when_the_served_range_is_finalized() 
 }
 
 #[tokio::test]
+async fn test_runner_reports_backlog_when_logs_are_not_followed() {
+    let reader = RecordingDatalensReader::new(Vec::new()).with_partial(
+        137,
+        25,
+        44,
+        None,
+        IncompleteReason::NotFollowedYet,
+    );
+    assert_follow_wait(137, reader).await;
+}
+
+#[tokio::test]
 async fn test_runner_waits_when_latest_block_anchors_are_not_followed() {
+    let reader = RecordingDatalensReader::new(Vec::new())
+        .with_block_incomplete(IncompleteReason::NotFollowedYet);
+    assert_follow_wait(42161, reader).await;
+}
+
+async fn assert_follow_wait(chain_id: u64, reader: RecordingDatalensReader) {
     let env = BTreeMap::from([
         (
             "ORMPINDEXER_DATALENS_ENDPOINT".to_owned(),
@@ -1207,16 +1225,18 @@ async fn test_runner_waits_when_latest_block_anchors_are_not_followed() {
             "ORMPINDEXER_DATALENS_APPLICATION".to_owned(),
             "ormp-production".to_owned(),
         ),
-        ("ORMPINDEXER_ENABLED_CHAINS".to_owned(), "46".to_owned()),
+        (
+            "ORMPINDEXER_ENABLED_CHAINS".to_owned(),
+            chain_id.to_string(),
+        ),
         ("ORMPINDEXER_BATCH_SIZE".to_owned(), "20".to_owned()),
         ("ORMPINDEXER_START_BLOCK".to_owned(), "25".to_owned()),
         ("ORMPINDEXER_FINALITY_MODE".to_owned(), "latest".to_owned()),
     ]);
     let config = RuntimeConfig::from_env_map(&env).expect("config parses");
-    let reader = RecordingDatalensReader::new(Vec::new())
-        .with_head(46, 30)
-        .with_finalized_head(46, 20)
-        .with_block_incomplete(IncompleteReason::NotFollowedYet);
+    let reader = reader
+        .with_head(chain_id, 60)
+        .with_finalized_head(chain_id, 20);
     let checkpoints = InMemoryCheckpointStore::default();
     let runner = IndexerRunner::new(
         config,
@@ -1229,7 +1249,20 @@ async fn test_runner_waits_when_latest_block_anchors_are_not_followed() {
     let report = runner.run_once().await.expect("waiting is not a failure");
 
     assert_eq!(report.checkpoints_advanced, 0);
-    assert_eq!(checkpoints.next_block(46, "evm.logs").await.unwrap(), 25);
+    assert_eq!(
+        checkpoints.next_block(chain_id, "evm.logs").await.unwrap(),
+        25
+    );
+    let row = ormpindexer::metrics::snapshot()
+        .runtime_rows
+        .into_iter()
+        .find(|row| row.chain_id == chain_id && row.dataset == "evm.logs")
+        .expect("runtime metrics");
+    assert_eq!(row.remaining_blocks, Some(35));
+    assert_eq!(
+        row.incomplete_serves_total.get("not_followed_yet"),
+        Some(&1)
+    );
 }
 
 fn incomplete_serves(chain_id: u64, reason: &str) -> u64 {

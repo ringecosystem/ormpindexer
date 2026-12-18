@@ -322,8 +322,23 @@ where
         batch_started: Instant,
         result: DatalensLogQueryResult,
     ) -> anyhow::Result<ProcessedRangeReport> {
+        let records_read = result.logs.len();
+        let stop_without_progress = || {
+            crate::metrics::record_remaining_blocks(
+                chain.chain_id,
+                dataset,
+                remaining_blocks(target_block, range.from_block),
+            );
+            ProcessedRangeReport {
+                next_block: range.from_block,
+                ranges_queried: 1,
+                records_read: records_read as u64,
+                stop_poll: true,
+                ..ProcessedRangeReport::default()
+            }
+        };
         let Some(served_end) = result.served_end else {
-            warn_stuck_incomplete(chain.chain_id, dataset, result.incomplete_reason);
+            record_incomplete(chain.chain_id, dataset, result.incomplete_reason);
             log::info!(
                 "ORMP Datalens batch served nothing chain_id={} dataset={} from_block={} to_block={} incomplete={:?}",
                 chain.chain_id,
@@ -332,13 +347,7 @@ where
                 range.to_block,
                 result.incomplete_reason
             );
-            return Ok(ProcessedRangeReport {
-                next_block: range.from_block,
-                ranges_queried: 1,
-                records_read: result.logs.len() as u64,
-                stop_poll: true,
-                ..ProcessedRangeReport::default()
-            });
+            return Ok(stop_without_progress());
         };
         let served_start = result.served_start.with_context(|| {
             format!(
@@ -356,8 +365,7 @@ where
             );
         }
         let served_end = served_end.min(range.to_block);
-        warn_stuck_incomplete(chain.chain_id, dataset, result.incomplete_reason);
-        let records_read = result.logs.len();
+        record_incomplete(chain.chain_id, dataset, result.incomplete_reason);
         let stop_poll = result.incomplete_reason.is_some() || served_end < range.to_block;
         let incomplete_reason = result.incomplete_reason;
         let logs = result.logs;
@@ -394,13 +402,7 @@ where
             .block_anchors_for_range(chain, dataset, served_range, &logs)
             .await?
         else {
-            return Ok(ProcessedRangeReport {
-                next_block: range.from_block,
-                ranges_queried: 1,
-                records_read: logs.len() as u64,
-                stop_poll: true,
-                ..ProcessedRangeReport::default()
-            });
+            return Ok(stop_without_progress());
         };
         let written = self
             .writer
@@ -519,7 +521,7 @@ where
                 )
             })?;
         if !current_blocks.covers(from_block, to_block) {
-            warn_stuck_incomplete(chain.chain_id, dataset, current_blocks.incomplete_reason);
+            record_incomplete(chain.chain_id, dataset, current_blocks.incomplete_reason);
             log::info!(
                 "ORMP Datalens reorg check waiting chain_id={} dataset={dataset} from_block={from_block} to_block={to_block} incomplete={:?}",
                 chain.chain_id,
@@ -614,7 +616,7 @@ where
                 )
             })?;
         if !blocks.covers(range.from_block, range.to_block) {
-            warn_stuck_incomplete(chain.chain_id, dataset, blocks.incomplete_reason);
+            record_incomplete(chain.chain_id, dataset, blocks.incomplete_reason);
             log::info!(
                 "ORMP Datalens block anchors waiting chain_id={} dataset={dataset} from_block={} to_block={} incomplete={:?}",
                 chain.chain_id,
@@ -694,10 +696,11 @@ fn block_anchors_from_blocks(
     Ok(anchors)
 }
 
-fn warn_stuck_incomplete(chain_id: u64, dataset: &str, reason: Option<IncompleteReason>) {
+fn record_incomplete(chain_id: u64, dataset: &str, reason: Option<IncompleteReason>) {
     let Some(reason) = reason else {
         return;
     };
+    crate::metrics::record_incomplete_serve(chain_id, dataset, reason.as_str());
     if !matches!(
         reason,
         IncompleteReason::ProviderError | IncompleteReason::BudgetExhausted
@@ -708,7 +711,6 @@ fn warn_stuck_incomplete(chain_id: u64, dataset: &str, reason: Option<Incomplete
         "ORMP Datalens serve stalled chain_id={chain_id} dataset={dataset} incomplete={}",
         reason.as_str()
     );
-    crate::metrics::record_incomplete_serve(chain_id, dataset, reason.as_str());
 }
 
 fn log_query_start(chain: &ChainConfig, dataset: &str, range: BlockRange, target_block: u64) {
@@ -735,6 +737,12 @@ struct BatchProgress {
     eta_seconds: u64,
 }
 
+fn remaining_blocks(target_block: u64, next_block: u64) -> u64 {
+    target_block
+        .checked_sub(next_block)
+        .map_or(0, |distance| distance.saturating_add(1))
+}
+
 fn batch_progress(
     range: BlockRange,
     target_block: u64,
@@ -745,11 +753,7 @@ fn batch_progress(
         .to_block
         .saturating_sub(range.from_block)
         .saturating_add(1);
-    let remaining_blocks = if next_block > target_block {
-        0
-    } else {
-        target_block.saturating_sub(next_block).saturating_add(1)
-    };
+    let remaining_blocks = remaining_blocks(target_block, next_block);
     let elapsed_seconds = duration.as_secs_f64().max(0.001);
     let current_rate_blocks_per_second = batch_blocks as f64 / elapsed_seconds;
     let eta_seconds = if remaining_blocks == 0 {
@@ -778,4 +782,16 @@ fn failure_backoff(poll_interval: Duration, consecutive_failures: u64) -> Durati
     let multiplier = 1_u128 << consecutive_failures.saturating_sub(1).min(10);
     let millis = poll_interval.as_millis().max(1).saturating_mul(multiplier);
     Duration::from_millis(millis.min(60_000) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remaining_blocks;
+
+    #[test]
+    fn remaining_blocks_includes_the_target_without_overflow() {
+        assert_eq!(remaining_blocks(25, 25), 1);
+        assert_eq!(remaining_blocks(25, 26), 0);
+        assert_eq!(remaining_blocks(u64::MAX, 0), u64::MAX);
+    }
 }
